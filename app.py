@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os, re, sys, time, random, requests, subprocess,ctypes
+from datetime import datetime
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -101,6 +102,13 @@ def diag_turnstile_dom(sb, errors=None):
 #  页面注入脚本
 # Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
 TURNSTILE_TOKEN_JS = """
+try {
+    var dlg = document.querySelector('div[role="dialog"]');
+    if (dlg) {
+        var scoped = dlg.querySelector('input[name="cf-turnstile-response"]');
+        if (scoped && scoped.value) return scoped.value;
+    }
+} catch (e) {}
 try { if (window.turnstile && window.turnstile.getResponse) {
         var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
 var el = document.querySelector('input[name="cf-turnstile-response"]');
@@ -108,7 +116,8 @@ return el ? (el.value || '') : '';
 """
 
 TURNSTILE_EXISTS_JS = """
-return document.querySelector(
+var scope = document.querySelector('div[role="dialog"]') || document;
+return scope.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
 ) !== null;
 """
@@ -129,8 +138,8 @@ function findWidget(root) {
     }
     return null;
 }
-function boxFromTokenInput() {
-    var el = document.querySelector('input[name="cf-turnstile-response"]');
+function boxFromTokenInput(root) {
+    var el = root.querySelector('input[name="cf-turnstile-response"]');
     var cur = el ? el.parentElement : null;
     for (var k = 0; k < 6 && cur; k++) {
         var r = cur.getBoundingClientRect();
@@ -139,7 +148,8 @@ function boxFromTokenInput() {
     }
     return null;
 }
-var hit = findWidget(document) || boxFromTokenInput();
+var dlg = document.querySelector('div[role="dialog"]');
+var hit = findWidget(dlg || document) || boxFromTokenInput(dlg || document);
 if (!hit) return null;
 var hr = hit.getBoundingClientRect();
 return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
@@ -310,22 +320,29 @@ def normalize_date(date_str: str) -> str:
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{4}-\d{2}-\d{2})"
 
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+# 到期日前的关键词: 只在关键词附近取日期, 避免匹配账单日/注册日等无关日期
+EXPIRY_KEYWORD_RE = r"(?:[Ee]xpir(?:es|y|ation)?|[Nn]ext\s+renewal|[Vv]alid\s+until)[^0-9]{0,24}"
+
 def extract_expiry_date(page_source: str) -> str:
-    patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
-        DATE_RE,                                # 兜底匹配
-    ]
-    
-    for pattern in patterns:
-        match = re.search(pattern, page_source)
-        if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
-            return normalize_date(match.group(1))
-            
+    if not page_source:
+        return None
+    match = re.search(EXPIRY_KEYWORD_RE + DATE_RE, page_source)
+    if match:
+        return normalize_date(match.group(1))
+    return None
+
+# 解析到期日期为 date 对象, 用于比较续期前后是否真的变晚
+def parse_expiry(date_str):
+    if not date_str:
+        return None
+    text = normalize_date(str(date_str).strip())
+    for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%d %b %Y", "%d %B %Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
     return None
 
 # 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
@@ -339,6 +356,51 @@ def get_expiry_from_dom(sb) -> str:
         except Exception:
             pass
     return None
+
+# 只在可见的续期按钮文本里读倒计时, 不扫整页源码
+def get_visible_renew_countdown(sb):
+    for selector in ('type:button("Renew free plan")', 'button:contains("Renew free plan")', '[class*="btn btn-primary btn-sm"]'):
+        try:
+            if sb.is_element_visible(selector):
+                text = sb.get_text(selector) or ""
+                match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", text, re.I)
+                if match:
+                    return match.group(1)
+        except Exception:
+            pass
+    return None
+
+ERROR_HINT_RE = re.compile(r"(?i)(error|failed|invalid|captcha|try again|too (?:early|soon)|not allowed|unable to|could not|couldn't)")
+
+# 轮询弹窗结果: 关闭=提交成功, 出现错误提示=失败, 超时=未知
+def wait_renew_result(sb, timeout=30):
+    error_selectors = ['[role="alert"]', '[class*="toast"]', '[class*="alert"]', '[class*="error"]', '.text-danger']
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for selector in error_selectors:
+            try:
+                if sb.is_element_visible(selector):
+                    text = (sb.get_text(selector) or "").strip()
+                    if text and ERROR_HINT_RE.search(text):
+                        return "error", text
+            except Exception:
+                pass
+        try:
+            dialog_open = sb.is_element_visible('div[role="dialog"]')
+        except Exception:
+            dialog_open = False
+        if not dialog_open:
+            return "closed", ""
+        time.sleep(1)
+    return "timeout", ""
+
+def save_debug_screenshot(sb, prefix="renew_debug"):
+    try:
+        path = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        sb.save_screenshot(path)
+        print(f"📸 已保存现场截图: {path}")
+    except Exception as e:
+        print(f"⚠️ 截图失败: {e}")
 
 # 主流程
 def main():
@@ -490,63 +552,66 @@ def main():
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
-            # 点击续期按钮
+            # 点击续期按钮（必须点中弹窗内按钮，否则直接判失败）
             print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            time.sleep(5)
 
-            modal_button_clicked = False
             try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
+                sb.click('div[role="dialog"] button.btn-primary', timeout=8)
                 print("✅ 已点击续期按钮")
             except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+                print(f"❌ 续期按钮点击失败: {e}")
+                save_debug_screenshot(sb)
+                send_telegram_message(format_notification("❌ 续期失败", error=f"弹窗内续期按钮点击失败: {str(e)[:100]}"))
+                return
 
-            sb.sleep(5)
+            # 等待站点返回结果: 弹窗关闭=提交成功, 出现错误提示=失败
+            result_state, result_detail = wait_renew_result(sb, timeout=30)
+            if result_state == "error":
+                print(f"❌ 站点返回错误: {result_detail}")
+                send_telegram_message(format_notification("❌ 续期失败", error=f"站点返回: {result_detail[:120]}"))
+                return
+            if result_state != "closed":
+                print("⚠️ 等待续期结果超时，弹窗未关闭")
+                save_debug_screenshot(sb)
+                send_telegram_message(format_notification("⚠️ 续期结果未知", extra="弹窗未关闭，请手动检查"))
+                return
+
+            # 刷新后以"到期日期必须变晚"作为唯一成功判据, 倒计时仅作辅助信息
+            print("⏳ 校验到期日期是否变化...")
             sb.refresh()
-            print("⏳ 等待新的过期时间...")
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
 
-            # 提取新的到期日期和倒计时
             try:
-                new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
+                new_page_text = sb.get_page_text()
             except Exception:
-                new_page_text = sb.get_page_source()
+                new_page_text = ""
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
-            if new_match:
-                new_countdown = new_match.group(1)
-                print(f"✅ 续期成功！新的倒计时: {new_countdown}")
-                if new_expiry:
-                    print(f"📅 新的到期日期: {new_expiry}")
-                send_telegram_message(
-                    format_notification(
-                        "✅ 续期成功",
-                        extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后",
-                        expiry_date=new_expiry or "（未获取到）"
-                    )
-                )
+            new_countdown = get_visible_renew_countdown(sb)
+            old_dt = parse_expiry(current_expiry)
+            new_dt = parse_expiry(new_expiry)
+
+            if old_dt and new_dt and new_dt > old_dt:
+                print(f"✅ 续期成功：到期日期 {current_expiry} → {new_expiry}")
+                extra = f"⏱️ 可续期时间: {format_countdown(new_countdown)}后" if new_countdown else "到期日期已更新"
+                send_telegram_message(format_notification("✅ 续期成功", extra=extra, expiry_date=new_expiry))
+            elif old_dt and new_dt:
+                print(f"❌ 到期日期未变化: {new_expiry}，本次续期未生效")
+                save_debug_screenshot(sb)
+                send_telegram_message(format_notification(
+                    "❌ 续期未成功",
+                    extra="到期日期未变化，站点可能拒绝了本次续期",
+                    expiry_date=new_expiry,
+                ))
             else:
-                if new_expiry and new_expiry != current_expiry:
-                    print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
-                    send_telegram_message(
-                        format_notification(
-                            "✅ 续期成功",
-                            extra="到期日期已更新",
-                            expiry_date=new_expiry
-                        )
-                    )
-                else:
-                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
-                    send_telegram_message(
-                        format_notification(
-                            "⚠️ 续期可能未成功",
-                            extra="请登录后台检查",
-                            expiry_date=current_expiry or "（未获取到）"
-                        )
-                    )
+                print(f"⚠️ 无法验证续期结果 (旧: {current_expiry}, 新: {new_expiry})")
+                save_debug_screenshot(sb)
+                send_telegram_message(format_notification(
+                    "⚠️ 续期结果未知",
+                    extra="未能取得可比较的到期日期，请手动检查",
+                    expiry_date=new_expiry or current_expiry or "（未获取到）",
+                ))
 
         else:
             if countdown_text:
